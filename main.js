@@ -36,7 +36,8 @@ var DEFAULT_SETTINGS = {
   enableQuickLook: true,
   schedulingMode: "confidence",
   cueMode: "blank",
-  enableTypedRecall: false
+  enableTypedRecall: false,
+  chunkMode: "off"
 };
 function getToday() {
   return window.moment().format("YYYY-MM-DD");
@@ -143,6 +144,18 @@ function scoreRecall(reference, typed) {
   }
   return { correct: dp[n][m], total: n, refWords, matchedRef };
 }
+function splitChunks(body, mode) {
+  const text = body.trim();
+  if (!text) return [body];
+  let parts;
+  if (mode === "paragraph") {
+    parts = text.split(/\n\s*\n+/);
+  } else {
+    parts = text.split(/(?<=[.!?]["'”’)\]]?)\s+(?=["'“‘([]?[A-Z0-9])/);
+  }
+  const chunks = parts.map((s) => s.trim()).filter(Boolean);
+  return chunks.length ? chunks : [body];
+}
 var RevisionItemView = class extends import_obsidian.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
@@ -156,6 +169,9 @@ var RevisionItemView = class extends import_obsidian.ItemView {
   confidence = "Hard";
   originalTexts = /* @__PURE__ */ new WeakMap();
   isDomWrapped = false;
+  chunks = [];
+  // review pieces of the current note (one entry = whole note when off)
+  currentChunk = 0;
   headerTitle;
   headerCount;
   topDirective;
@@ -242,7 +258,7 @@ var RevisionItemView = class extends import_obsidian.ItemView {
     };
     this.btnFinish = rightControls.createEl("button", { text: "Finish & Log", cls: "echo-btn echo-btn-primary echo-btn-nav" });
     this.btnFinish.onclick = async () => {
-      await this.logAndNext();
+      await this.advanceOrFinish();
     };
     this.gradeBar = rightControls.createDiv("echo-grade-bar");
     const grades = ["Again", "Hard", "Good", "Easy"];
@@ -258,6 +274,19 @@ var RevisionItemView = class extends import_obsidian.ItemView {
     this.gradeBar.style.display = "none";
   }
   async loadCurrentNote() {
+    const file = this.queue[this.currentIndex];
+    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    this.confidence = fm?.echo_confidence || "Hard";
+    this.headerTitle.textContent = `Revising: ${file.basename}`;
+    const rawText = await this.app.vault.read(file);
+    const { body } = extractFrontmatter(rawText);
+    const mode = this.plugin.settings.chunkMode;
+    this.chunks = mode === "off" ? [body] : splitChunks(body, mode);
+    this.currentChunk = 0;
+    await this.renderCurrentChunk();
+  }
+  // Render the active chunk (whole note when chunking is off) and reset per-chunk masking state.
+  async renderCurrentChunk() {
     this.currentStep = 1;
     this.scrollPos = 0;
     this.originalTexts = /* @__PURE__ */ new WeakMap();
@@ -267,15 +296,20 @@ var RevisionItemView = class extends import_obsidian.ItemView {
     this.typeInput.value = "";
     this.typeResult.empty();
     const file = this.queue[this.currentIndex];
-    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    this.confidence = fm?.echo_confidence || "Hard";
-    this.headerTitle.textContent = `Revising: ${file.basename}`;
-    this.headerCount.textContent = `Note ${this.currentIndex + 1} of ${this.queue.length}`;
-    const rawText = await this.app.vault.read(file);
-    const { body } = extractFrontmatter(rawText);
+    const total = this.chunks.length;
+    this.headerCount.textContent = total > 1 ? `Note ${this.currentIndex + 1}/${this.queue.length} \xB7 chunk ${this.currentChunk + 1}/${total}` : `Note ${this.currentIndex + 1} of ${this.queue.length}`;
     this.mdContainer.empty();
-    await import_obsidian.MarkdownRenderer.render(this.app, body, this.mdContainer, file.path, this);
+    await import_obsidian.MarkdownRenderer.render(this.app, this.chunks[this.currentChunk], this.mdContainer, file.path, this);
     this.updateStepUI();
+  }
+  // Called from the final step: advance to the next chunk, or log the note and move on.
+  async advanceOrFinish() {
+    if (this.currentChunk < this.chunks.length - 1) {
+      this.currentChunk++;
+      await this.renderCurrentChunk();
+    } else {
+      await this.logAndNext();
+    }
   }
   updateStepUI() {
     const sm2Mode = this.plugin.settings.schedulingMode === "sm2";
@@ -300,7 +334,13 @@ var RevisionItemView = class extends import_obsidian.ItemView {
       this.btnBack.disabled = false;
       this.btnBack.style.opacity = "1";
       this.btnNext.style.display = "none";
-      if (sm2Mode) {
+      const isLastChunk = this.currentChunk >= this.chunks.length - 1;
+      if (!isLastChunk) {
+        this.bottomDirectiveText.innerHTML = "If you're unsure about a word, go back two steps and reread that part.";
+        this.btnFinish.style.display = "block";
+        this.btnFinish.textContent = "Next chunk";
+        this.gradeBar.style.display = "none";
+      } else if (sm2Mode) {
         this.bottomDirectiveText.innerHTML = "How did that go? Grade your recall to schedule the next review.";
         this.btnFinish.style.display = "none";
         this.gradeBar.style.display = "flex";
@@ -1065,6 +1105,10 @@ var EchoRecallSettingsTab = class extends import_obsidian.PluginSettingTab {
     }));
     new import_obsidian.Setting(containerEl).setName("Enable typed recall").setDesc("Adds a '\u2328 Type' button in a session to type the passage from memory and score it against the note (word-level accuracy).").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableTypedRecall).onChange(async (val) => {
       this.plugin.settings.enableTypedRecall = val;
+      await this.plugin.saveSettings();
+    }));
+    new import_obsidian.Setting(containerEl).setName("Chunking").setDesc("Break a long note into smaller pieces and drill one at a time, then move on. Paragraph: split on blank lines. Sentence: split on sentence endings (verse-number aware). Off: review the whole note at once.").addDropdown((drop) => drop.addOption("off", "Off (whole note)").addOption("paragraph", "By paragraph").addOption("sentence", "By sentence").setValue(this.plugin.settings.chunkMode).onChange(async (val) => {
+      this.plugin.settings.chunkMode = val;
       await this.plugin.saveSettings();
     }));
     new import_obsidian.Setting(containerEl).setName("Enable Quick-Look and Cheating Mode").setDesc("Allows clicking on a blank to reveal the word (turns red to indicate a cheat)").addToggle((toggle) => toggle.setValue(this.plugin.settings.enableQuickLook).onChange(async (val) => {
